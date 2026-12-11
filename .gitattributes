@@ -2,3 +2,13 @@
 *.png binary
 run.ps1 linguist-documentation
 zc-*.ps1 linguist-documentation
+
+# The old TypeScript/React version lived in a deleted branch. Keep the
+# language statistics focused on the current pure-Rust codebase.
+*.ts linguist-vendored
+*.tsx linguist-vendored
+*.mdx linguist-vendored
+*.css linguist-vendored
+*.astro linguist-vendored
+*.js linguist-vendored
+*.jsx linguist-vendored
