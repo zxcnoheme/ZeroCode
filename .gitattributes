@@ -1,0 +1,4 @@
+*.rgba binary
+*.png binary
+run.ps1 linguist-documentation
+zc-*.ps1 linguist-documentation
