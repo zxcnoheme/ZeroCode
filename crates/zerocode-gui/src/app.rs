@@ -918,10 +918,12 @@ impl ZeroCodeApp {
                         });
                         ui.horizontal(|ui| {
                             icons.label(ui, "multi-window", 18.0, settings.style.accent.into_color32());
-                            ui.label(egui::RichText::new("Мини-чаты поверх главного экрана").color(text));
-                            if ui.small_button("−").clicked() { settings.floating_chat_count = settings.floating_chat_count.saturating_sub(1); }
-                            ui.label(settings.floating_chat_count.to_string());
-                            if ui.small_button("+").clicked() { settings.floating_chat_count = (settings.floating_chat_count + 1).min(3); }
+                            ui.label(egui::RichText::new("Мини-чаты").color(text));
+                            ui.label(
+                                egui::RichText::new("создаются кнопкой в шапке рабочего пространства")
+                                    .small()
+                                    .color(muted),
+                            );
                         });
                         ui.checkbox(&mut settings.scale_related_fields, "Масштабировать связанные поля");
                         Self::field_label(ui, "Поведение последующих сообщений", muted);
@@ -1151,7 +1153,7 @@ impl ZeroCodeApp {
                     14.0,
                     settings.style.text_secondary.into_color32(),
                 )
-                .on_hover_text("Открыть новый чат в отдельном окне Windows")
+                .on_hover_text("Переместить текущую сессию в отдельное окно Windows")
                 .clicked()
             {
                 self.detach_main_chat(settings);
@@ -1345,10 +1347,12 @@ impl ZeroCodeApp {
                 .open(&mut open)
                 .resizable(true)
                 .collapsible(false)
-                .default_size(egui::vec2(360.0, 400.0))
+                .default_size(egui::vec2(400.0, 460.0))
+                .min_width(360.0)
+                .max_width(460.0)
                 .default_pos(egui::pos2(
-                    ui.max_rect().right() - 384.0 - ((id - 1) % 3) as f32 * 372.0,
-                    ui.max_rect().top() + 64.0,
+                    ui.max_rect().right() - 424.0 - ((id - 1) % 3) as f32 * 20.0,
+                    ui.max_rect().top() + 24.0,
                 ))
                 .frame(
                     egui::Frame::none()
@@ -1363,7 +1367,7 @@ impl ZeroCodeApp {
                 )
                 .show(ctx, |ui| {
                     let ChatPane { state, view, .. } = &mut *pane;
-                    view.ui(ui, state, settings, icons);
+                    view.compact_ui(ui, state, settings, icons);
                 });
                 if !open {
                     close_ids.push(id);
