@@ -1,0 +1,8 @@
+/target
+/opencode-rust-base
+/ZeroCode.zip
+/zc-*.png
+/zc-*.txt
+/zerocode-preview.png
+*.log
+*.pdb
