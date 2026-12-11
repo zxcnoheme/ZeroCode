@@ -6,3 +6,9 @@
 /zerocode-preview.png
 *.log
 *.pdb
+.env
+.env.*
+*.pem
+*.key
+secrets.json
+settings.json
