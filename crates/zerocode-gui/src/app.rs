@@ -224,6 +224,51 @@ impl ZeroCodeApp {
         self.state.last_error = None;
     }
 
+    /// Ресайз окна за края: своя верхняя панель остаётся, но окно тянется как обычное.
+    /// Курсор у края (6px) меняет форму, нажатие запускает системный ресайз.
+    fn edge_resize(&mut self, ctx: &egui::Context) {
+        use egui::viewport::ResizeDirection;
+        if self.maximized {
+            return;
+        }
+        let screen_rect = ctx.input(|i| i.screen_rect());
+        let Some(pos) = ctx.input(|i| i.pointer.hover_pos()) else {
+            return;
+        };
+        const MARGIN: f32 = 6.0;
+        let near_left = pos.x - screen_rect.left() <= MARGIN;
+        let near_right = screen_rect.right() - pos.x <= MARGIN;
+        let near_top = pos.y - screen_rect.top() <= MARGIN;
+        let near_bottom = screen_rect.bottom() - pos.y <= MARGIN;
+        let (dir, cursor) = match (near_left, near_right, near_top, near_bottom) {
+            (true, _, true, _) => (
+                ResizeDirection::NorthWest,
+                egui::CursorIcon::ResizeNorthWest,
+            ),
+            (_, true, true, _) => (
+                ResizeDirection::NorthEast,
+                egui::CursorIcon::ResizeNorthEast,
+            ),
+            (true, _, _, true) => (
+                ResizeDirection::SouthWest,
+                egui::CursorIcon::ResizeSouthWest,
+            ),
+            (_, true, _, true) => (
+                ResizeDirection::SouthEast,
+                egui::CursorIcon::ResizeSouthEast,
+            ),
+            (true, _, _, _) => (ResizeDirection::West, egui::CursorIcon::ResizeWest),
+            (_, true, _, _) => (ResizeDirection::East, egui::CursorIcon::ResizeEast),
+            (_, _, true, _) => (ResizeDirection::North, egui::CursorIcon::ResizeNorth),
+            (_, _, _, true) => (ResizeDirection::South, egui::CursorIcon::ResizeSouth),
+            _ => return,
+        };
+        ctx.set_cursor_icon(cursor);
+        if ctx.input(|i| i.pointer.button_pressed(egui::PointerButton::Primary)) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::BeginResize(dir));
+        }
+    }
+
     // ---------- topbar ----------
 
     fn topbar(&mut self, ctx: &egui::Context, settings: &AppSettings, icons: &IconSet) {
@@ -2196,6 +2241,7 @@ impl eframe::App for ZeroCodeApp {
             self.state.settings.save();
             self.state.refresh_llm_client();
         }
+        self.edge_resize(ctx);
     }
 }
 
