@@ -5,7 +5,6 @@ mod app_state;
 mod chat_view;
 mod icons;
 mod llm_client;
-mod sessions_view;
 mod settings;
 mod style;
 
