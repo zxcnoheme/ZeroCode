@@ -168,6 +168,9 @@ pub struct ZeroCodeApp {
     spawn_anim: Option<SpawnAnim>,
     last_page: Page,
     page_anim_start: Option<Instant>,
+    import_status: String,
+    catalog_rx:
+        Option<crossbeam_channel::Receiver<Result<Vec<crate::settings::ProviderPreset>, String>>>,
 }
 
 impl Default for ZeroCodeApp {
@@ -191,6 +194,8 @@ impl Default for ZeroCodeApp {
             spawn_anim: None,
             last_page: Page::Home,
             page_anim_start: None,
+            import_status: String::new(),
+            catalog_rx: None,
         }
     }
 }
@@ -404,6 +409,73 @@ impl ZeroCodeApp {
     }
 
     // ---------- topbar ----------
+
+    /// Скачать каталог провайдеров с models.dev (источник каталога OpenCode) в фоне.
+    fn start_catalog_download(&mut self) {
+        if self.catalog_rx.is_some() {
+            return;
+        }
+        let (tx, rx) = crossbeam_channel::unbounded();
+        self.catalog_rx = Some(rx);
+        self.import_status = "Скачиваю каталог models.dev…".to_string();
+        std::thread::spawn(move || {
+            let result: Result<Vec<crate::settings::ProviderPreset>, String> = (|| {
+                let runtime = tokio::runtime::Runtime::new().map_err(|e| e.to_string())?;
+                runtime.block_on(async {
+                    let client = reqwest::Client::builder()
+                        .timeout(std::time::Duration::from_secs(60))
+                        .build()
+                        .map_err(|e| e.to_string())?;
+                    let doc: serde_json::Value = client
+                        .get("https://models.dev/api.json")
+                        .send()
+                        .await
+                        .map_err(|e| e.to_string())?
+                        .json()
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    let mut presets = Vec::new();
+                    if let Some(obj) = doc.as_object() {
+                        for (key, pdata) in obj {
+                            let name = pdata
+                                .get("name")
+                                .and_then(|n| n.as_str())
+                                .unwrap_or(key)
+                                .to_string();
+                            let base_url = pdata
+                                .get("api")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or_default()
+                                .to_string();
+                            let model = pdata
+                                .get("models")
+                                .and_then(|m| m.as_object())
+                                .and_then(|m| m.keys().next().cloned())
+                                .unwrap_or_default();
+                            let hint = pdata
+                                .get("env")
+                                .and_then(|e| e.as_array())
+                                .map(|a| {
+                                    a.iter()
+                                        .filter_map(|v| v.as_str())
+                                        .collect::<Vec<_>>()
+                                        .join(", ")
+                                })
+                                .unwrap_or_default();
+                            presets.push(crate::settings::ProviderPreset {
+                                name,
+                                base_url,
+                                model,
+                                hint,
+                            });
+                        }
+                    }
+                    Ok(presets)
+                })
+            })();
+            let _ = tx.send(result);
+        });
+    }
 
     fn topbar(&mut self, ctx: &egui::Context, settings: &AppSettings, icons: &IconSet) {
         egui::TopBottomPanel::top("topbar")
@@ -1858,6 +1930,9 @@ impl ZeroCodeApp {
         saved: &mut bool,
         icons: &IconSet,
         accent_hex: &mut String,
+        import_status: &mut String,
+        start_catalog: &mut bool,
+        catalog_loading: bool,
     ) {
         let text = settings.style.text_main.into_color32();
         let muted = settings.style.text_muted.into_color32();
@@ -2590,6 +2665,106 @@ impl ZeroCodeApp {
                                             .color(muted),
                                         );
                                     }
+                                    ui.add_space(18.0);
+                                    Self::field_label(ui, "Импорт из OpenCode", muted);
+                                    ui.horizontal_wrapped(|ui| {
+                                        if ui
+                                            .button("Импортировать провайдеров и модели")
+                                            .clicked()
+                                        {
+                                            *import_status = settings.import_opencode();
+                                        }
+                                        if ui.button("Импортировать скиллы").clicked() {
+                                            *import_status =
+                                                match settings.import_opencode_skills() {
+                                                    Ok(names) => format!(
+                                                        "Скиллы импортированы ({}): {}",
+                                                        names.len(),
+                                                        names.join(", ")
+                                                    ),
+                                                    Err(e) => e,
+                                                };
+                                        }
+                                        let label = if catalog_loading {
+                                            "Скачиваю каталог…"
+                                        } else {
+                                            "Скачать каталог models.dev"
+                                        };
+                                        if ui.button(label).clicked() && !catalog_loading {
+                                            *start_catalog = true;
+                                        }
+                                    });
+                                    if !import_status.is_empty() {
+                                        ui.add_space(6.0);
+                                        ui.label(
+                                            egui::RichText::new(import_status.as_str())
+                                                .small()
+                                                .color(muted),
+                                        );
+                                    }
+                                    ui.add_space(18.0);
+                                    Self::field_label(
+                                        ui,
+                                        "Каталог провайдеров — готовые к подключению",
+                                        muted,
+                                    );
+                                    for i in 0..settings.provider_presets.len() {
+                                        let (pname, pmodel, purl) = {
+                                            let p = &settings.provider_presets[i];
+                                            (p.name.clone(), p.model.clone(), p.base_url.clone())
+                                        };
+                                        ui.horizontal(|ui| {
+                                            ui.vertical(|ui| {
+                                                ui.label(
+                                                    egui::RichText::new(&pname)
+                                                        .small()
+                                                        .strong()
+                                                        .color(text),
+                                                );
+                                                ui.label(
+                                                    egui::RichText::new(format!(
+                                                        "{} · {}",
+                                                        pmodel, purl
+                                                    ))
+                                                    .small()
+                                                    .color(muted),
+                                                );
+                                            });
+                                            ui.with_layout(
+                                                egui::Layout::right_to_left(egui::Align::Center),
+                                                |ui| {
+                                                    if ui.small_button("Добавить").clicked() {
+                                                        if settings
+                                                            .providers
+                                                            .iter()
+                                                            .any(|p| p.name == pname)
+                                                        {
+                                                            *import_status = format!(
+                                                                "{} уже добавлен",
+                                                                pname
+                                                            );
+                                                        } else {
+                                                            settings.providers.push(
+                                                                crate::settings::ProviderConfig {
+                                                                    name: pname.clone(),
+                                                                    base_url: purl.clone(),
+                                                                    api_key: String::new(),
+                                                                    model: pmodel.clone(),
+                                                                    enabled: true,
+                                                                },
+                                                            );
+                                                            settings.save();
+                                                            *import_status = format!(
+                                                                "Провайдер {} добавлен — введите API-ключ выше",
+                                                                pname
+                                                            );
+                                                        }
+                                                    }
+                                                },
+                                            );
+                                        });
+                                        ui.add_space(2.0);
+                                    }
                                 }
                             }
                             ui.add_space(24.0);
@@ -2651,11 +2826,46 @@ impl eframe::App for ZeroCodeApp {
         }
 
         let settings = self.state.settings.clone();
+        // Результат загрузки каталога models.dev (если поток завершился).
+        if let Some(rx) = &self.catalog_rx {
+            let received = rx.try_recv();
+            match received {
+                Ok(Ok(presets)) => {
+                    let existing: std::collections::HashSet<String> = self
+                        .state
+                        .settings
+                        .provider_presets
+                        .iter()
+                        .map(|p| p.name.clone())
+                        .collect();
+                    let mut added = 0usize;
+                    for p in presets {
+                        if !existing.contains(&p.name) {
+                            self.state.settings.provider_presets.push(p);
+                            added += 1;
+                        }
+                    }
+                    self.state.settings.save();
+                    self.import_status =
+                        format!("Каталог models.dev загружен: новых пресетов — {added}");
+                    self.catalog_rx = None;
+                }
+                Ok(Err(e)) => {
+                    self.import_status = format!("Не удалось скачать models.dev: {e}");
+                    self.catalog_rx = None;
+                }
+                Err(crossbeam_channel::TryRecvError::Empty) => {}
+                Err(crossbeam_channel::TryRecvError::Disconnected) => {
+                    self.catalog_rx = None;
+                }
+            }
+        }
         self.topbar(ctx, &settings, &icons);
         self.sidebar(ctx, &settings, &icons);
         self.right_panel(ctx, &settings, &icons);
 
         let mut settings_saved = false;
+        let mut start_catalog = false;
         let active_page = self.page;
         // Fade страницы при переключении (если анимации включены).
         if active_page != self.last_page {
@@ -2702,6 +2912,9 @@ impl eframe::App for ZeroCodeApp {
                         &mut settings_saved,
                         &icons,
                         &mut self.accent_hex,
+                        &mut self.import_status,
+                        &mut start_catalog,
+                        self.catalog_rx.is_some(),
                     ),
                 }
             });
@@ -2711,6 +2924,9 @@ impl eframe::App for ZeroCodeApp {
         if settings_saved {
             self.state.settings.save();
             self.state.refresh_llm_client();
+        }
+        if start_catalog {
+            self.start_catalog_download();
         }
         if !self.maximized {
             Self::edge_resize_window(ctx);

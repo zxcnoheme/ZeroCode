@@ -164,87 +164,90 @@ impl Default for GlobalStyle {
 
 impl GlobalStyle {
     pub fn apply_appearance(&mut self, appearance: &str) {
+        // Палитры: тонированная нейтральная шкала (фон -> панель -> элемент -> рамка),
+        // три уровня текста и один приглушённый акцент. Значения подобраны по шагам
+        // светлоты OKLCH; контраст пар проверяется отдельно.
         let (background, panel, element, border, text, secondary, muted, accent) = match appearance
         {
             "paper" => (
-                [242, 240, 235],
+                [243, 241, 234],
                 [250, 248, 243],
-                [232, 229, 221],
-                [213, 208, 197],
-                [37, 39, 42],
-                [76, 79, 83],
-                [104, 106, 109],
-                [159, 91, 57],
+                [234, 230, 219],
+                [217, 210, 191],
+                [38, 40, 44],
+                [81, 86, 95],
+                [96, 100, 108],
+                [156, 91, 49],
             ),
             "midnight" => (
-                [15, 20, 34],
-                [20, 27, 43],
-                [28, 37, 57],
-                [42, 53, 76],
-                [226, 232, 244],
-                [190, 200, 220],
-                [145, 158, 183],
-                [130, 158, 235],
+                [15, 22, 34],
+                [22, 32, 46],
+                [31, 44, 62],
+                [44, 61, 82],
+                [232, 237, 245],
+                [174, 188, 210],
+                [126, 144, 168],
+                [111, 160, 220],
             ),
             "forest" => (
-                [17, 24, 21],
-                [22, 31, 27],
-                [30, 41, 35],
-                [46, 61, 52],
-                [226, 235, 228],
-                [192, 207, 195],
-                [150, 172, 155],
-                [134, 189, 145],
+                [16, 26, 20],
+                [23, 36, 28],
+                [32, 50, 40],
+                [46, 68, 54],
+                [228, 238, 229],
+                [170, 192, 173],
+                [127, 151, 132],
+                [123, 175, 134],
             ),
             "rose" => (
-                [29, 22, 25],
-                [37, 28, 32],
-                [49, 37, 41],
-                [67, 50, 56],
-                [241, 228, 232],
-                [211, 191, 198],
-                [172, 151, 159],
-                [224, 144, 169],
+                [24, 18, 22],
+                [32, 26, 30],
+                [44, 35, 41],
+                [64, 49, 59],
+                [241, 230, 235],
+                [199, 171, 184],
+                [158, 132, 146],
+                [211, 147, 169],
             ),
             "sand" => (
-                [36, 31, 25],
-                [45, 38, 30],
-                [57, 48, 37],
-                [78, 65, 48],
-                [240, 231, 214],
-                [212, 197, 170],
-                [176, 158, 128],
-                [218, 171, 105],
+                [22, 19, 16],
+                [30, 26, 22],
+                [42, 36, 30],
+                [61, 53, 43],
+                [239, 231, 216],
+                [201, 187, 163],
+                [162, 143, 120],
+                [211, 163, 94],
             ),
             "violet" => (
-                [25, 21, 32],
-                [33, 28, 42],
-                [45, 38, 56],
-                [63, 52, 79],
-                [235, 228, 244],
-                [207, 194, 222],
-                [168, 153, 185],
-                [184, 151, 220],
+                [20, 17, 24],
+                [29, 24, 36],
+                [41, 34, 50],
+                [60, 49, 73],
+                [236, 229, 244],
+                [191, 174, 214],
+                [154, 135, 181],
+                [172, 147, 220],
             ),
             "ocean" => (
-                [18, 28, 33],
-                [23, 37, 43],
-                [31, 49, 57],
-                [45, 68, 76],
-                [225, 238, 239],
-                [190, 214, 218],
-                [146, 178, 184],
-                [100, 187, 194],
+                [12, 22, 28],
+                [18, 32, 41],
+                [27, 46, 57],
+                [41, 66, 79],
+                [226, 240, 243],
+                [172, 200, 209],
+                [129, 162, 175],
+                [99, 184, 204],
             ),
             "graphite" => (
-                [18, 18, 18],
-                [24, 24, 24],
-                [30, 30, 30],
-                [43, 43, 43],
-                [224, 224, 224],
-                [198, 198, 198],
-                [176, 176, 176],
-                [227, 164, 125],
+                [19, 19, 21],
+                [27, 27, 29],
+                [36, 36, 40],
+                [50, 50, 54],
+                [233, 233, 234],
+                [188, 188, 190],
+                [142, 142, 147],
+                [210, 139, 95],
             ),
             _ => return,
         };
@@ -302,6 +305,106 @@ impl Default for ProviderConfig {
     }
 }
 
+/// Готовый пресет провайдера: в каталоге можно добавить одной кнопкой.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ProviderPreset {
+    pub name: String,
+    pub base_url: String,
+    pub model: String,
+    pub hint: String,
+}
+
+fn preset(name: &str, base_url: &str, model: &str, hint: &str) -> ProviderPreset {
+    ProviderPreset {
+        name: name.to_string(),
+        base_url: base_url.to_string(),
+        model: model.to_string(),
+        hint: hint.to_string(),
+    }
+}
+
+/// Встроенный каталог популярных провайдеров (OpenAI-совместимые API).
+pub fn builtin_presets() -> Vec<ProviderPreset> {
+    vec![
+        preset("OpenAI", "https://api.openai.com/v1", "gpt-4o", "platform.openai.com"),
+        preset("Anthropic", "https://api.anthropic.com/v1", "claude-sonnet-4-5", "console.anthropic.com"),
+        preset("Google Gemini", "https://generativelanguage.googleapis.com/v1beta/openai", "gemini-2.0-flash", "aistudio.google.com"),
+        preset("Groq", "https://api.groq.com/openai/v1", "llama-3.3-70b-versatile", "console.groq.com"),
+        preset("OpenRouter", "https://openrouter.ai/api/v1", "openai/gpt-4o", "openrouter.ai"),
+        preset("DeepSeek", "https://api.deepseek.com/v1", "deepseek-chat", "platform.deepseek.com"),
+        preset("Mistral", "https://api.mistral.ai/v1", "mistral-large-latest", "console.mistral.ai"),
+        preset("xAI", "https://api.x.ai/v1", "grok-4", "console.x.ai"),
+        preset("Together AI", "https://api.together.xyz/v1", "meta-llama/Llama-3.3-70B-Instruct-Turbo", "together.ai"),
+        preset("Fireworks AI", "https://api.fireworks.ai/inference/v1", "accounts/fireworks/models/llama-v3p3-70b-instruct", "fireworks.ai"),
+        preset("Cerebras", "https://api.cerebras.ai/v1", "llama-3.3-70b", "cerebras.ai"),
+        preset("SambaNova", "https://api.sambanova.ai/v1", "Meta-Llama-3.3-70B-Instruct", "sambanova.ai"),
+        preset("Cohere", "https://api.cohere.com/compatibility/v1", "command-a-03-2025", "dashboard.cohere.com"),
+        preset("NVIDIA NIM", "https://integrate.api.nvidia.com/v1", "meta/llama-3.3-70b-instruct", "build.nvidia.com"),
+        preset("Perplexity", "https://api.perplexity.ai", "sonar", "perplexity.ai/settings/api"),
+        preset("Moonshot (Kimi)", "https://api.moonshot.ai/v1", "kimi-k2", "platform.moonshot.ai"),
+        preset("Zhipu GLM", "https://open.bigmodel.cn/api/paas/v4", "glm-4.5", "open.bigmodel.cn"),
+        preset("Qwen (DashScope)", "https://dashscope-intl.aliyuncs.com/compatible-mode/v1", "qwen-max", "modelstudio.console.aliyun.com"),
+        preset("GitHub Models", "https://models.github.ai/inference", "openai/gpt-4o", "github.com/settings/tokens"),
+        preset("Hugging Face", "https://router.huggingface.co/v1", "meta-llama/Llama-3.1-8B-Instruct", "huggingface.co/settings/tokens"),
+        preset("Azure OpenAI", "https://YOUR_RESOURCE.openai.azure.com/openai/deployments/YOUR_DEPLOYMENT/chat/completions?api-version=2024-02-01", "gpt-4o", "замените YOUR_RESOURCE и YOUR_DEPLOYMENT; нужен resource key"),
+        preset("Amazon Bedrock", "https://bedrock-runtime.us-east-1.amazonaws.com", "anthropic.claude-sonnet-4-5", "нужны AWS-ключи; регион задаётся в URL"),
+        preset("Ollama (локально)", "http://localhost:11434/v1", "llama3.1", "ollama serve; ключ не нужен"),
+        preset("LM Studio (локально)", "http://localhost:1234/v1", "local-model", "включите локальный сервер в LM Studio"),
+        preset("llama.cpp (локально)", "http://localhost:8080/v1", "local-model", "llama-server; ключ не нужен"),
+    ]
+}
+
+/// Базовый URL по имени пакета провайдера из opencode.json (AI SDK).
+fn npm_base_url(npm: &str) -> Option<&'static str> {
+    Some(match npm {
+        "@ai-sdk/openai" => "https://api.openai.com/v1",
+        "@ai-sdk/anthropic" => "https://api.anthropic.com/v1",
+        "@ai-sdk/google" => "https://generativelanguage.googleapis.com/v1beta/openai",
+        "@ai-sdk/groq" => "https://api.groq.com/openai/v1",
+        "@ai-sdk/mistral" => "https://api.mistral.ai/v1",
+        "@ai-sdk/deepseek" => "https://api.deepseek.com/v1",
+        "@ai-sdk/xai" => "https://api.x.ai/v1",
+        "@ai-sdk/openrouter" => "https://openrouter.ai/api/v1",
+        "@ai-sdk/cohere" => "https://api.cohere.com/compatibility/v1",
+        "@ai-sdk/amazon-bedrock" => "https://bedrock-runtime.us-east-1.amazonaws.com",
+        "@ai-sdk/azure" => "https://YOUR_RESOURCE.openai.azure.com/openai/deployments/YOUR_DEPLOYMENT/chat/completions?api-version=2024-02-01",
+        _ => return None,
+    })
+}
+
+/// Пути, где OpenCode хранит конфиг на этой машине.
+pub fn opencode_config_paths() -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    if let Some(home) = dirs::home_dir() {
+        paths.push(home.join(".config/opencode/opencode.json"));
+        paths.push(home.join(".opencode/opencode.json"));
+    }
+    if let Some(appdata) = std::env::var_os("APPDATA") {
+        paths.push(PathBuf::from(appdata).join("opencode/opencode.json"));
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        paths.push(cwd.join(".opencode/opencode.json"));
+        paths.push(cwd.join("opencode.json"));
+    }
+    paths
+}
+
+/// Папки скиллов OpenCode, которые можно импортировать в ZeroCode.
+pub fn opencode_skills_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Some(home) = dirs::home_dir() {
+        dirs.push(home.join(".config/opencode/skills"));
+        dirs.push(home.join(".opencode/skills"));
+    }
+    if let Some(appdata) = std::env::var_os("APPDATA") {
+        dirs.push(PathBuf::from(appdata).join("opencode/skills"));
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        dirs.push(cwd.join(".opencode/skills"));
+    }
+    dirs
+}
+
 /// Настройки приложения (как в Opencode Preferences)
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
@@ -327,6 +430,7 @@ pub struct AppSettings {
     pub spawn_animation: String,
     pub animation_speed: f32,
     pub providers: Vec<ProviderConfig>,
+    pub provider_presets: Vec<ProviderPreset>,
     pub selected_provider: Option<String>,
     pub selected_model: String,
 }
@@ -354,6 +458,7 @@ impl Default for AppSettings {
             spawn_animation: "pour".to_string(),
             animation_speed: 1.0,
             providers: vec![],
+            provider_presets: builtin_presets(),
             selected_provider: None,
             selected_model: "Kilo Gateway / NVIDIA: Nemotron 3.5 Super VL (free)".to_string(),
         }
@@ -389,4 +494,157 @@ impl AppSettings {
             let _ = fs::write(&path, json);
         }
     }
+
+    /// Импорт провайдеров и моделей из opencode.json (OpenCode).
+    /// Возвращает человекочитаемый отчёт.
+    pub fn import_opencode(&mut self) -> String {
+        let mut tried: Vec<String> = Vec::new();
+        for path in opencode_config_paths() {
+            tried.push(path.display().to_string());
+            let Ok(data) = fs::read_to_string(&path) else {
+                continue;
+            };
+            let Ok(doc): Result<serde_json::Value, _> = serde_json::from_str(&data) else {
+                return format!("{}: не удалось разобрать JSON", path.display());
+            };
+            let Some(providers) = doc.get("provider").and_then(|p| p.as_object()) else {
+                return format!("{}: нет секции provider", path.display());
+            };
+            let mut added: Vec<String> = Vec::new();
+            let mut model_total = 0usize;
+            for (key, pdata) in providers {
+                let models: Vec<String> = pdata
+                    .get("models")
+                    .and_then(|m| m.as_object())
+                    .map(|m| {
+                        let mut ids: Vec<String> = m.keys().cloned().collect();
+                        ids.sort();
+                        ids
+                    })
+                    .unwrap_or_default();
+                model_total += models.len();
+                let name = pdata
+                    .get("name")
+                    .and_then(|n| n.as_str())
+                    .unwrap_or(key)
+                    .to_string();
+                if self.providers.iter().any(|p| p.name == name) {
+                    continue;
+                }
+                let options = pdata.get("options");
+                let base_url = options
+                    .and_then(|o| o.get("baseURL"))
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string())
+                    .or_else(|| {
+                        pdata
+                            .get("npm")
+                            .and_then(|n| n.as_str())
+                            .and_then(npm_base_url)
+                            .map(|s| s.to_string())
+                    })
+                    .unwrap_or_default();
+                let api_key = options
+                    .and_then(|o| o.get("apiKey"))
+                    .and_then(|v| v.as_str())
+                    .filter(|k| !k.trim_start().starts_with('{'))
+                    .unwrap_or_default()
+                    .to_string();
+                let model = models.first().cloned().unwrap_or_default();
+                self.providers.push(ProviderConfig {
+                    name: name.clone(),
+                    base_url,
+                    api_key,
+                    model,
+                    enabled: true,
+                });
+                added.push(name);
+            }
+            self.save();
+            if added.is_empty() {
+                return format!(
+                    "{}: провайдеры уже есть в ZeroCode (моделей у OpenCode: {})",
+                    path.display(),
+                    model_total
+                );
+            }
+            return format!(
+                "Импортировано {} провайдеров (моделей в конфиге: {}). Для каждого взята первая модель — остальные можно сменить вручную.",
+                added.len(),
+                model_total
+            );
+        }
+        format!(
+            "opencode.json не найден. Проверенные пути: {}",
+            tried.join("; ")
+        )
+    }
+
+    /// Импорт скиллов OpenCode в %APPDATA%\\zerocode\\skills.
+    /// Возвращает имена импортированных скиллов.
+    pub fn import_opencode_skills(&self) -> Result<Vec<String>, String> {
+        let dest_root = Self::config_path()
+            .parent()
+            .map(|p| p.join("skills"))
+            .ok_or("нет папки конфига")?;
+        let mut imported: Vec<String> = Vec::new();
+        for src_dir in opencode_skills_dirs() {
+            let Ok(entries) = fs::read_dir(&src_dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if !path.is_dir() {
+                    continue;
+                }
+                let skill_md = path.join("SKILL.md");
+                if !skill_md.is_file() {
+                    continue;
+                }
+                let dir_name = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_default();
+                let mut human_name = dir_name.clone();
+                if let Ok(text) = fs::read_to_string(&skill_md) {
+                    for line in text.lines().take(20) {
+                        if let Some(rest) = line.trim().strip_prefix("name:") {
+                            let n = rest.trim().trim_matches('"').trim();
+                            if !n.is_empty() {
+                                human_name = n.to_string();
+                            }
+                            break;
+                        }
+                    }
+                }
+                let dest = dest_root.join(&dir_name);
+                if dest.exists() {
+                    continue;
+                }
+                if copy_dir_all(&path, &dest).is_ok() && !imported.contains(&human_name) {
+                    imported.push(human_name);
+                }
+            }
+        }
+        if imported.is_empty() {
+            Err("Скиллы OpenCode не найдены (искали в ~/.config/opencode/skills)".to_string())
+        } else {
+            Ok(imported)
+        }
+    }
+}
+
+fn copy_dir_all(src: &std::path::Path, dst: &std::path::Path) -> std::io::Result<()> {
+    fs::create_dir_all(dst)?;
+    for entry in fs::read_dir(src)? {
+        let entry = entry?;
+        let from = entry.path();
+        let to = dst.join(entry.file_name());
+        if from.is_dir() {
+            copy_dir_all(&from, &to)?;
+        } else {
+            fs::copy(&from, &to)?;
+        }
+    }
+    Ok(())
 }
