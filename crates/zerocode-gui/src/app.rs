@@ -106,6 +106,33 @@ fn remove_leaf(node: SplitNode, target: u64) -> SplitNode {
     }
 }
 
+fn first_leaf_id(node: &SplitNode) -> Option<u64> {
+    match node {
+        SplitNode::Leaf(id) => Some(*id),
+        SplitNode::Split { first, .. } => first_leaf_id(first),
+    }
+}
+
+/// Первый лист в ветке, которая займёт место закрываемой панели.
+fn sibling_first_leaf(node: &SplitNode, target: u64) -> Option<u64> {
+    match node {
+        SplitNode::Leaf(_) => None,
+        SplitNode::Split { first, second, .. } => {
+            if let SplitNode::Leaf(id) = &**first {
+                if *id == target {
+                    return first_leaf_id(second);
+                }
+            }
+            if let SplitNode::Leaf(id) = &**second {
+                if *id == target {
+                    return first_leaf_id(first);
+                }
+            }
+            sibling_first_leaf(first, target).or_else(|| sibling_first_leaf(second, target))
+        }
+    }
+}
+
 enum PaneAction {
     Split {
         target: u64,
@@ -121,6 +148,7 @@ struct SpawnAnim {
     id: u64,
     started: Instant,
     from_rect: Option<egui::Rect>,
+    dir: SplitDir,
 }
 
 pub struct ZeroCodeApp {
@@ -138,6 +166,8 @@ pub struct ZeroCodeApp {
     pending_close_ids: Arc<Mutex<Vec<u64>>>,
     tree: SplitNode,
     spawn_anim: Option<SpawnAnim>,
+    last_page: Page,
+    page_anim_start: Option<Instant>,
 }
 
 impl Default for ZeroCodeApp {
@@ -159,6 +189,8 @@ impl Default for ZeroCodeApp {
             pending_close_ids: Arc::new(Mutex::new(Vec::new())),
             tree: SplitNode::Leaf(0),
             spawn_anim: None,
+            last_page: Page::Home,
+            page_anim_start: None,
         }
     }
 }
@@ -331,11 +363,8 @@ impl ZeroCodeApp {
 
     /// Ресайз окна за края: своя верхняя панель остаётся, но окно тянется как обычное.
     /// Курсор у края (6px) меняет форму, нажатие запускает системный ресайз.
-    fn edge_resize(&mut self, ctx: &egui::Context) {
+    fn edge_resize_window(ctx: &egui::Context) {
         use egui::viewport::ResizeDirection;
-        if self.maximized {
-            return;
-        }
         let screen_rect = ctx.input(|i| i.screen_rect());
         let Some(pos) = ctx.input(|i| i.pointer.hover_pos()) else {
             return;
@@ -582,9 +611,65 @@ impl ZeroCodeApp {
                         icons,
                     );
                     ui.add_space(6.0);
-                    if Self::accent_button(ui, icons, "Новая сессия", settings) {
-                        self.new_session();
-                    }
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        let btn_w = (ui.available_width() - 40.0).max(80.0);
+                        if ui
+                            .add_sized(
+                                [btn_w, 34.0],
+                                egui::Button::image_and_text(
+                                    icons.image(
+                                        "plus",
+                                        16.0,
+                                        settings.style.background.into_color32(),
+                                    ),
+                                    egui::RichText::new("Новая сессия")
+                                        .color(settings.style.background.into_color32()),
+                                )
+                                .fill(settings.style.accent.into_color32())
+                                .rounding(8.0),
+                            )
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .clicked()
+                        {
+                            self.new_session();
+                        }
+                        ui.add_space(6.0);
+                        // Плюсик рядом: новая рабочая зона (главная панель делится пополам).
+                        let can_add = count_leaves(&self.tree) < settings.max_panels.max(1);
+                        let (rect, response) =
+                            ui.allocate_exact_size(egui::vec2(34.0, 34.0), egui::Sense::click());
+                        let fill = if response.hovered() && can_add {
+                            Self::hover_fill(settings)
+                        } else {
+                            settings.style.element_bg.into_color32()
+                        };
+                        ui.painter().rect_filled(rect, 8.0, fill);
+                        ui.painter().rect_stroke(
+                            rect,
+                            8.0,
+                            egui::Stroke::new(1.0_f32, settings.style.border_subtle.into_color32()),
+                        );
+                        let tint = if can_add {
+                            settings.style.text_main.into_color32()
+                        } else {
+                            settings.style.text_muted.into_color32().gamma_multiply(0.5)
+                        };
+                        icons.paint(ui, "plus", rect.shrink(9.0), tint);
+                        if response
+                            .on_hover_text("Новая рабочая зона")
+                            .on_hover_cursor(if can_add {
+                                egui::CursorIcon::PointingHand
+                            } else {
+                                egui::CursorIcon::Default
+                            })
+                            .clicked()
+                            && can_add
+                        {
+                            self.page = Page::Home;
+                            self.split_programmatic(settings);
+                        }
+                    });
 
                     ui.add_space(24.0);
                     Self::section_label(ui, "ЧЕРНОВИКИ", settings);
@@ -1086,7 +1171,7 @@ impl ZeroCodeApp {
 
     /// Программный сплит главной панели (Ctrl+N).
     fn split_programmatic(&mut self, settings: &AppSettings) {
-        if count_leaves(&self.tree) >= 4 {
+        if count_leaves(&self.tree) >= settings.max_panels.max(1) {
             return;
         }
         let new_id = self.add_chat(settings, false, false);
@@ -1095,6 +1180,7 @@ impl ZeroCodeApp {
             id: new_id,
             started: Instant::now(),
             from_rect: None,
+            dir: SplitDir::Row,
         });
     }
 
@@ -1172,36 +1258,59 @@ impl ZeroCodeApp {
         actions: &mut Vec<PaneAction>,
         leaves: usize,
     ) {
-        // Анимация рождения: панель раскрывается из рамки родителя.
+        // Анимация рождения: вид и скорость — из настроек.
         let mut display_rect = rect;
+        let mut opacity = 1.0_f32;
         let anim = self
             .spawn_anim
             .as_ref()
             .filter(|a| a.id == id)
-            .map(|a| (a.started, a.from_rect));
-        if let Some((started, from_rect)) = anim {
-            let p = (started.elapsed().as_secs_f32() / 0.28).clamp(0.0, 1.0);
+            .map(|a| (a.started, a.from_rect, a.dir));
+        if let Some((started, from_rect, dir)) = anim {
+            let speed = settings.animation_speed.clamp(0.4, 2.5);
+            let p = (started.elapsed().as_secs_f32() / (0.28 / speed)).clamp(0.0, 1.0);
             let e = 1.0 - (1.0 - p).powi(3);
-            let from =
-                from_rect.unwrap_or_else(|| rect.shrink(rect.width().min(rect.height()) * 0.22));
-            display_rect = egui::Rect::from_min_max(
-                egui::pos2(
-                    from.min.x + (rect.min.x - from.min.x) * e,
-                    from.min.y + (rect.min.y - from.min.y) * e,
-                ),
-                egui::pos2(
-                    from.max.x + (rect.max.x - from.max.x) * e,
-                    from.max.y + (rect.max.y - from.max.y) * e,
-                ),
-            );
+            match settings.spawn_animation.as_str() {
+                "fade" => {
+                    opacity = e;
+                }
+                "slide" => {
+                    let delta = match dir {
+                        SplitDir::Row => egui::vec2(rect.width() * 0.35 * (1.0 - e), 0.0),
+                        SplitDir::Column => egui::vec2(0.0, rect.height() * 0.35 * (1.0 - e)),
+                    };
+                    display_rect = rect.translate(delta);
+                }
+                "none" => {}
+                _ => {
+                    // pour: раскрытие из рамки родителя
+                    let from = from_rect
+                        .unwrap_or_else(|| rect.shrink(rect.width().min(rect.height()) * 0.22));
+                    display_rect = egui::Rect::from_min_max(
+                        egui::pos2(
+                            from.min.x + (rect.min.x - from.min.x) * e,
+                            from.min.y + (rect.min.y - from.min.y) * e,
+                        ),
+                        egui::pos2(
+                            from.max.x + (rect.max.x - from.max.x) * e,
+                            from.max.y + (rect.max.y - from.max.y) * e,
+                        ),
+                    );
+                }
+            }
             if p < 1.0 {
                 ui.ctx().request_repaint();
             } else {
                 self.spawn_anim = None;
             }
         }
+        if !settings.animations_enabled {
+            opacity = 1.0;
+            display_rect = rect;
+            self.spawn_anim = None;
+        }
 
-        let can_split = leaves < 4;
+        let can_split = leaves < settings.max_panels.max(1);
         let title = if id == 0 {
             "Главная сессия".to_string()
         } else {
@@ -1211,6 +1320,7 @@ impl ZeroCodeApp {
         };
 
         ui.allocate_new_ui(egui::UiBuilder::new().max_rect(display_rect), |ui| {
+            ui.set_opacity(opacity);
             egui::Frame::none()
                 .fill(settings.style.panel_bg.into_color32())
                 .stroke(egui::Stroke::new(
@@ -1227,7 +1337,7 @@ impl ZeroCodeApp {
                         let title_width = (ui.available_width() - 110.0).max(40.0);
                         let (title_rect, title_response) = ui.allocate_exact_size(
                             egui::vec2(title_width, 20.0),
-                            egui::Sense::hover(),
+                            egui::Sense::drag(),
                         );
                         ui.painter().with_clip_rect(title_rect).text(
                             egui::pos2(title_rect.left(), title_rect.center().y),
@@ -1236,7 +1346,62 @@ impl ZeroCodeApp {
                             egui::FontId::proportional(12.5),
                             settings.style.text_main.into_color32(),
                         );
-                        title_response.on_hover_text(title.clone());
+                        let is_dragged = title_response.dragged();
+                        let is_hovered = title_response.hovered();
+                        let is_stopped = title_response.drag_stopped();
+                        title_response.on_hover_text(format!(
+                            "{title}\nПотяните за заголовок, чтобы вынести панель в отдельное окно"
+                        ));
+                        // Tear-off: призрак панели следует за курсором во время перетаскивания.
+                        if is_dragged {
+                            if let Some(pos) = ui.ctx().input(|i| i.pointer.hover_pos()) {
+                                let ghost_title = title.clone();
+                                egui::Area::new(egui::Id::new(("teardrop", id)))
+                                    .fixed_pos(pos + egui::vec2(14.0, 12.0))
+                                    .order(egui::Order::Foreground)
+                                    .show(ui.ctx(), |ui| {
+                                        ui.set_opacity(0.85);
+                                        egui::Frame::none()
+                                            .fill(settings.style.panel_bg.into_color32())
+                                            .stroke(egui::Stroke::new(
+                                                1.5_f32,
+                                                settings.style.accent.into_color32(),
+                                            ))
+                                            .rounding(8.0)
+                                            .inner_margin(egui::Margin::symmetric(12.0, 8.0))
+                                            .show(ui, |ui| {
+                                                ui.horizontal(|ui| {
+                                                    icons.label(
+                                                        ui,
+                                                        "chat",
+                                                        14.0,
+                                                        settings.style.accent.into_color32(),
+                                                    );
+                                                    ui.label(
+                                                        egui::RichText::new(ghost_title)
+                                                            .small()
+                                                            .strong()
+                                                            .color(settings.style.text_main),
+                                                    );
+                                                });
+                                            });
+                                    });
+                            }
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+                        }
+                        if is_hovered && !is_dragged {
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+                        }
+                        if is_stopped {
+                            let screen_rect = ui.ctx().input(|i| i.screen_rect());
+                            let outside = ui
+                                .ctx()
+                                .input(|i| i.pointer.hover_pos())
+                                .map_or(false, |pos| !screen_rect.contains(pos));
+                            if outside {
+                                actions.push(PaneAction::Separate(id));
+                            }
+                        }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if id != 0 {
                                 if Self::tile_icon(
@@ -1260,15 +1425,21 @@ impl ZeroCodeApp {
                                     actions.push(PaneAction::Separate(id));
                                 }
                             }
+                            let right_tip_owned;
+                            let down_tip_owned;
                             let right_tip = if can_split {
                                 "Разделить панель: новая сессия справа"
                             } else {
-                                "Максимум 4 панели"
+                                right_tip_owned =
+                                    format!("Максимум {} панелей", settings.max_panels.max(1));
+                                &right_tip_owned
                             };
                             let down_tip = if can_split {
                                 "Разделить панель: новая сессия снизу"
                             } else {
-                                "Максимум 4 панели"
+                                down_tip_owned =
+                                    format!("Максимум {} панелей", settings.max_panels.max(1));
+                                &down_tip_owned
                             };
                             if Self::split_icon_button(ui, settings, true, can_split, down_tip) {
                                 actions.push(PaneAction::Split {
@@ -1312,7 +1483,7 @@ impl ZeroCodeApp {
         ratio: &mut f32,
         settings: &AppSettings,
     ) {
-        const GAP: f32 = 10.0;
+        let gap = settings.panel_gap.clamp(0.0, 24.0);
         ui.allocate_new_ui(egui::UiBuilder::new().max_rect(sep_rect), |ui| {
             let (_, response) = ui.allocate_exact_size(sep_rect.size(), egui::Sense::drag());
             let active = response.hovered() || response.dragged();
@@ -1346,15 +1517,17 @@ impl ZeroCodeApp {
                 if let Some(pos) = ui.ctx().input(|i| i.pointer.hover_pos()) {
                     match dir {
                         SplitDir::Row => {
-                            let inner = (node_rect.width() - GAP).max(1.0);
-                            let w1 =
-                                (pos.x - node_rect.min.x).clamp(140.0, (inner - 140.0).max(140.0));
+                            let inner = (node_rect.width() - gap).max(1.0);
+                            let min_size = settings.panel_min_size.clamp(60.0, 400.0);
+                            let w1 = (pos.x - node_rect.min.x)
+                                .clamp(min_size, (inner - min_size).max(min_size));
                             *ratio = w1 / inner;
                         }
                         SplitDir::Column => {
-                            let inner = (node_rect.height() - GAP).max(1.0);
-                            let h1 =
-                                (pos.y - node_rect.min.y).clamp(140.0, (inner - 140.0).max(140.0));
+                            let inner = (node_rect.height() - gap).max(1.0);
+                            let min_size = settings.panel_min_size.clamp(60.0, 400.0);
+                            let h1 = (pos.y - node_rect.min.y)
+                                .clamp(min_size, (inner - min_size).max(min_size));
                             *ratio = h1 / inner;
                         }
                     }
@@ -1373,7 +1546,7 @@ impl ZeroCodeApp {
         actions: &mut Vec<PaneAction>,
         leaves: usize,
     ) {
-        const GAP: f32 = 10.0;
+        let gap = settings.panel_gap.clamp(0.0, 24.0);
         match node {
             SplitNode::Leaf(id) => {
                 let id = *id;
@@ -1388,31 +1561,31 @@ impl ZeroCodeApp {
                 let dir = *dir;
                 let (rect_a, sep_rect, rect_b) = match dir {
                     SplitDir::Row => {
-                        let inner = (rect.width() - GAP).max(1.0);
+                        let inner = (rect.width() - gap).max(1.0);
                         let w1 = inner * *ratio;
                         (
                             egui::Rect::from_min_size(rect.min, egui::vec2(w1, rect.height())),
                             egui::Rect::from_min_size(
                                 egui::pos2(rect.min.x + w1, rect.min.y),
-                                egui::vec2(GAP, rect.height()),
+                                egui::vec2(gap, rect.height()),
                             ),
                             egui::Rect::from_min_size(
-                                egui::pos2(rect.min.x + w1 + GAP, rect.min.y),
+                                egui::pos2(rect.min.x + w1 + gap, rect.min.y),
                                 egui::vec2(inner - w1, rect.height()),
                             ),
                         )
                     }
                     SplitDir::Column => {
-                        let inner = (rect.height() - GAP).max(1.0);
+                        let inner = (rect.height() - gap).max(1.0);
                         let h1 = inner * *ratio;
                         (
                             egui::Rect::from_min_size(rect.min, egui::vec2(rect.width(), h1)),
                             egui::Rect::from_min_size(
                                 egui::pos2(rect.min.x, rect.min.y + h1),
-                                egui::vec2(rect.width(), GAP),
+                                egui::vec2(rect.width(), gap),
                             ),
                             egui::Rect::from_min_size(
-                                egui::pos2(rect.min.x, rect.min.y + h1 + GAP),
+                                egui::pos2(rect.min.x, rect.min.y + h1 + gap),
                                 egui::vec2(rect.width(), inner - h1),
                             ),
                         )
@@ -1433,17 +1606,22 @@ impl ZeroCodeApp {
                     dir,
                     from_rect,
                 } => {
-                    if count_leaves(&self.tree) < 4 && tree_contains(&self.tree, target) {
+                    if count_leaves(&self.tree) < settings.max_panels.max(1)
+                        && tree_contains(&self.tree, target)
+                    {
                         let new_id = self.add_chat(settings, false, false);
                         split_in(&mut self.tree, target, dir, new_id);
                         self.spawn_anim = Some(SpawnAnim {
                             id: new_id,
                             started: Instant::now(),
                             from_rect: Some(from_rect),
+                            dir,
                         });
                     }
                 }
                 PaneAction::Close(id) => {
+                    // Сосед «подпрыгнет» анимацией расширения на освободившееся место.
+                    let sibling = sibling_first_leaf(&self.tree, id);
                     self.extra_chats.retain(|pane| {
                         pane.try_lock()
                             .map(|g| g.id != id || g.floating || g.separate)
@@ -1452,9 +1630,23 @@ impl ZeroCodeApp {
                     if id != 0 {
                         let tree = std::mem::replace(&mut self.tree, SplitNode::Leaf(0));
                         self.tree = remove_leaf(tree, id);
+                        if settings.animations_enabled {
+                            if let Some(sib) = sibling {
+                                self.spawn_anim = Some(SpawnAnim {
+                                    id: sib,
+                                    started: Instant::now(),
+                                    from_rect: None,
+                                    dir: SplitDir::Row,
+                                });
+                            }
+                        }
                     }
                 }
                 PaneAction::Separate(id) => {
+                    if id == 0 {
+                        self.detach_main_chat(settings);
+                        continue;
+                    }
                     for pane_handle in &self.extra_chats {
                         if let Ok(mut pane) = pane_handle.try_lock() {
                             if pane.id == id {
@@ -1480,52 +1672,6 @@ impl ZeroCodeApp {
         ctx: &egui::Context,
     ) {
         let leaves = count_leaves(&self.tree);
-
-        ui.horizontal(|ui| {
-            icons.label(ui, "columns", 17.0, settings.style.accent.into_color32());
-            ui.label(
-                egui::RichText::new("Рабочее пространство")
-                    .strong()
-                    .color(settings.style.text_main),
-            );
-            ui.add_space(8.0);
-            ui.label(
-                egui::RichText::new(format!("панели: {leaves}/4"))
-                    .small()
-                    .color(settings.style.text_muted),
-            );
-            ui.separator();
-            if Self::tile_icon(
-                ui,
-                icons,
-                "multi-window",
-                settings.style.text_secondary.into_color32(),
-                "Создать мини-чат поверх экрана",
-                settings,
-            ) {
-                self.add_chat(settings, true, false);
-                self.state.settings.floating_chat_count = self
-                    .state
-                    .settings
-                    .floating_chat_count
-                    .saturating_add(1)
-                    .min(3);
-                self.state.settings.save();
-            }
-            if Self::tile_icon(
-                ui,
-                icons,
-                "window-tabs",
-                settings.style.text_secondary.into_color32(),
-                "Переместить текущую сессию в отдельное окно Windows",
-                settings,
-            ) {
-                self.detach_main_chat(settings);
-            }
-        });
-        ui.add_space(6.0);
-        ui.separator();
-        ui.add_space(8.0);
 
         let panes = self.extra_chats.clone();
         let mut actions: Vec<PaneAction> = Vec::new();
@@ -1601,7 +1747,8 @@ impl ZeroCodeApp {
                     .with_title(format!("ZeroCode — {}", pane.title))
                     .with_inner_size([780.0, 680.0])
                     .with_min_inner_size([520.0, 420.0])
-                    .with_position([160.0, 120.0]);
+                    .with_position([160.0, 120.0])
+                    .with_decorations(false);
                 let separate_handle = pane_handle.clone();
                 let sink = close_sink.clone();
                 let icons_clone = icons.clone();
@@ -1618,30 +1765,75 @@ impl ZeroCodeApp {
                     }
                     if let Ok(mut pane) = separate_handle.try_lock() {
                         crate::style::apply_style(viewport_ctx, &settings_clone.style);
-                        egui::CentralPanel::default()
+                        // Своя верхняя панель вместо виндовой рамки.
+                        egui::TopBottomPanel::top("sep-topbar")
                             .frame(
                                 egui::Frame::none()
-                                    .fill(settings_clone.style.background.into_color32()),
+                                    .fill(settings_clone.style.panel_bg.into_color32())
+                                    .stroke(egui::Stroke::new(
+                                        1.0_f32,
+                                        settings_clone.style.border_subtle.into_color32(),
+                                    ))
+                                    .inner_margin(egui::Margin::symmetric(10.0, 5.0)),
                             )
                             .show(viewport_ctx, |ui| {
                                 ui.horizontal(|ui| {
                                     icons_clone.label(
                                         ui,
                                         "chat",
-                                        16.0,
+                                        15.0,
                                         settings_clone.style.accent.into_color32(),
                                     );
                                     ui.label(
                                         egui::RichText::new(&pane.title)
+                                            .size(12.5)
                                             .strong()
                                             .color(settings_clone.style.text_main),
                                     );
+                                    let drag = ui.allocate_response(
+                                        egui::vec2((ui.available_width() - 80.0).max(0.0), 24.0),
+                                        egui::Sense::click_and_drag(),
+                                    );
+                                    if drag.drag_started() {
+                                        viewport_ctx
+                                            .send_viewport_cmd(egui::ViewportCommand::StartDrag);
+                                    }
+                                    if Self::window_control(
+                                        ui,
+                                        "minimize",
+                                        settings_clone.style.text_secondary.into_color32(),
+                                        &icons_clone,
+                                    )
+                                    .clicked()
+                                    {
+                                        viewport_ctx.send_viewport_cmd(
+                                            egui::ViewportCommand::Minimized(true),
+                                        );
+                                    }
+                                    if Self::window_control(
+                                        ui,
+                                        "close",
+                                        settings_clone.style.text_secondary.into_color32(),
+                                        &icons_clone,
+                                    )
+                                    .clicked()
+                                    {
+                                        viewport_ctx
+                                            .send_viewport_cmd(egui::ViewportCommand::Close);
+                                    }
                                 });
-                                ui.separator();
+                            });
+                        egui::CentralPanel::default()
+                            .frame(
+                                egui::Frame::none()
+                                    .fill(settings_clone.style.background.into_color32()),
+                            )
+                            .show(viewport_ctx, |ui| {
                                 let ChatPane { state, view, .. } = &mut *pane;
                                 view.compact_ui(ui, state, &settings_clone, &icons_clone);
                             });
                     }
+                    Self::edge_resize_window(viewport_ctx);
                 });
             }
         }
@@ -2193,6 +2385,67 @@ impl ZeroCodeApp {
                                             .color(muted),
                                         );
                                     });
+                                    ui.add_space(10.0);
+                                    Self::field_label(ui, "Настройки панелей", muted);
+                                    ui.add(
+                                        egui::Slider::new(&mut settings.panel_gap, 0.0..=24.0)
+                                            .text("Отступ между панелями"),
+                                    );
+                                    ui.add(
+                                        egui::Slider::new(
+                                            &mut settings.panel_min_size,
+                                            80.0..=320.0,
+                                        )
+                                        .text("Минимальный размер панели"),
+                                    );
+                                    let mut max_panels = settings.max_panels as f32;
+                                    if ui
+                                        .add(
+                                            egui::Slider::new(&mut max_panels, 2.0..=6.0)
+                                                .text("Максимум панелей"),
+                                        )
+                                        .changed()
+                                    {
+                                        settings.max_panels = max_panels.round() as usize;
+                                    }
+                                    ui.add_space(8.0);
+                                    Self::field_label(ui, "Анимации", muted);
+                                    ui.checkbox(
+                                        &mut settings.animations_enabled,
+                                        "Включить анимации интерфейса",
+                                    );
+                                    {
+                                        let label = match settings.spawn_animation.as_str() {
+                                            "slide" => "Сдвиг",
+                                            "fade" => "Растворение",
+                                            "none" => "Без анимации",
+                                            _ => "Выливание",
+                                        };
+                                        egui::ComboBox::from_id_salt("settings_spawn_anim")
+                                            .selected_text(label)
+                                            .width(220.0)
+                                            .show_ui(ui, |ui| {
+                                                for (value, name) in [
+                                                    ("pour", "Выливание"),
+                                                    ("slide", "Сдвиг"),
+                                                    ("fade", "Растворение"),
+                                                    ("none", "Без анимации"),
+                                                ] {
+                                                    ui.selectable_value(
+                                                        &mut settings.spawn_animation,
+                                                        value.to_string(),
+                                                        name,
+                                                    );
+                                                }
+                                            });
+                                    }
+                                    ui.add(
+                                        egui::Slider::new(
+                                            &mut settings.animation_speed,
+                                            0.4..=2.5,
+                                        )
+                                        .text("Скорость анимаций"),
+                                    );
                                     ui.checkbox(
                                         &mut settings.scale_related_fields,
                                         "Масштабировать связанные поля",
@@ -2404,38 +2657,64 @@ impl eframe::App for ZeroCodeApp {
 
         let mut settings_saved = false;
         let active_page = self.page;
+        // Fade страницы при переключении (если анимации включены).
+        if active_page != self.last_page {
+            self.last_page = active_page;
+            if self.state.settings.animations_enabled {
+                self.page_anim_start = Some(Instant::now());
+            }
+        }
+        let page_opacity = match self.page_anim_start {
+            Some(started) if self.state.settings.animations_enabled => {
+                let speed = self.state.settings.animation_speed.clamp(0.4, 2.5);
+                let p = (started.elapsed().as_secs_f32() / (0.18 / speed)).clamp(0.0, 1.0);
+                if p < 1.0 {
+                    ctx.request_repaint();
+                }
+                p
+            }
+            _ => 1.0,
+        };
         egui::CentralPanel::default()
             .frame(egui::Frame::none().fill(settings.style.background.into_color32()))
-            .show(ctx, |ui| match active_page {
-                Page::Home => self.workspace(ui, &settings, &icons, ctx),
-                Page::Search => Self::placeholder_page(
-                    ui,
-                    "Поиск сессий",
-                    "Здесь появится поиск по вашим разговорам.",
-                    &settings,
-                    &icons,
-                ),
-                Page::Automations => Self::placeholder_page(
-                    ui,
-                    "Автоматизации",
-                    "Создавайте повторяющиеся задачи для проекта.",
-                    &settings,
-                    &icons,
-                ),
-                Page::Settings => Self::settings_page(
-                    ui,
-                    &mut self.state.settings,
-                    &mut self.settings_section,
-                    &mut settings_saved,
-                    &icons,
-                    &mut self.accent_hex,
-                ),
+            .show(ctx, |ui| {
+                ui.set_opacity(page_opacity);
+                match active_page {
+                    Page::Home => self.workspace(ui, &settings, &icons, ctx),
+                    Page::Search => Self::placeholder_page(
+                        ui,
+                        "Поиск сессий",
+                        "Здесь появится поиск по вашим разговорам.",
+                        &settings,
+                        &icons,
+                    ),
+                    Page::Automations => Self::placeholder_page(
+                        ui,
+                        "Автоматизации",
+                        "Создавайте повторяющиеся задачи для проекта.",
+                        &settings,
+                        &icons,
+                    ),
+                    Page::Settings => Self::settings_page(
+                        ui,
+                        &mut self.state.settings,
+                        &mut self.settings_section,
+                        &mut settings_saved,
+                        &icons,
+                        &mut self.accent_hex,
+                    ),
+                }
             });
+        if page_opacity >= 1.0 {
+            self.page_anim_start = None;
+        }
         if settings_saved {
             self.state.settings.save();
             self.state.refresh_llm_client();
         }
-        self.edge_resize(ctx);
+        if !self.maximized {
+            Self::edge_resize_window(ctx);
+        }
     }
 }
 
