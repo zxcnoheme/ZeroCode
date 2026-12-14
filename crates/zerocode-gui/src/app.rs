@@ -4,6 +4,7 @@ use crate::icons::IconSet;
 use crate::settings::AppSettings;
 use eframe::egui;
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 pub struct ChatPane {
     id: u64,
@@ -22,6 +23,106 @@ enum Page {
     Settings,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SplitDir {
+    /// Панели в ряд, разделитель вертикальный (split right).
+    Row,
+    /// Панели друг под другом, разделитель горизонтальный (split down).
+    Column,
+}
+
+/// Дерево рабочих зон: листья — чаты, сплиты — делители с пропорцией.
+enum SplitNode {
+    Leaf(u64),
+    Split {
+        dir: SplitDir,
+        ratio: f32,
+        first: Box<SplitNode>,
+        second: Box<SplitNode>,
+    },
+}
+
+fn count_leaves(node: &SplitNode) -> usize {
+    match node {
+        SplitNode::Leaf(_) => 1,
+        SplitNode::Split { first, second, .. } => count_leaves(first) + count_leaves(second),
+    }
+}
+
+fn tree_contains(node: &SplitNode, target: u64) -> bool {
+    match node {
+        SplitNode::Leaf(id) => *id == target,
+        SplitNode::Split { first, second, .. } => {
+            tree_contains(first, target) || tree_contains(second, target)
+        }
+    }
+}
+
+fn split_in(node: &mut SplitNode, target: u64, dir: SplitDir, new_id: u64) -> bool {
+    match node {
+        SplitNode::Leaf(id) if *id == target => {
+            *node = SplitNode::Split {
+                dir,
+                ratio: 0.5,
+                first: Box::new(SplitNode::Leaf(target)),
+                second: Box::new(SplitNode::Leaf(new_id)),
+            };
+            true
+        }
+        SplitNode::Leaf(_) => false,
+        SplitNode::Split { first, second, .. } => {
+            split_in(first, target, dir, new_id) || split_in(second, target, dir, new_id)
+        }
+    }
+}
+
+fn remove_leaf(node: SplitNode, target: u64) -> SplitNode {
+    match node {
+        SplitNode::Leaf(id) => SplitNode::Leaf(id),
+        SplitNode::Split {
+            dir,
+            ratio,
+            first,
+            second,
+        } => {
+            let (first, second) = (*first, *second);
+            if let SplitNode::Leaf(id) = &first {
+                if *id == target {
+                    return second;
+                }
+            }
+            if let SplitNode::Leaf(id) = &second {
+                if *id == target {
+                    return first;
+                }
+            }
+            SplitNode::Split {
+                dir,
+                ratio,
+                first: Box::new(remove_leaf(first, target)),
+                second: Box::new(remove_leaf(second, target)),
+            }
+        }
+    }
+}
+
+enum PaneAction {
+    Split {
+        target: u64,
+        dir: SplitDir,
+        from_rect: egui::Rect,
+    },
+    Close(u64),
+    Separate(u64),
+}
+
+/// Анимация рождения панели: новая панель «выливается» из рамки родительской.
+struct SpawnAnim {
+    id: u64,
+    started: Instant,
+    from_rect: Option<egui::Rect>,
+}
+
 pub struct ZeroCodeApp {
     state: AppState,
     chat: ChatView,
@@ -35,6 +136,8 @@ pub struct ZeroCodeApp {
     extra_chats: Vec<Arc<Mutex<ChatPane>>>,
     next_chat_id: u64,
     pending_close_ids: Arc<Mutex<Vec<u64>>>,
+    tree: SplitNode,
+    spawn_anim: Option<SpawnAnim>,
 }
 
 impl Default for ZeroCodeApp {
@@ -54,6 +157,8 @@ impl Default for ZeroCodeApp {
             extra_chats: Vec::new(),
             next_chat_id: 1,
             pending_close_ids: Arc::new(Mutex::new(Vec::new())),
+            tree: SplitNode::Leaf(0),
+            spawn_anim: None,
         }
     }
 }
@@ -944,7 +1049,7 @@ impl ZeroCodeApp {
 
     // ---------- chats management ----------
 
-    fn add_chat(&mut self, settings: &AppSettings, floating: bool, separate: bool) {
+    fn add_chat(&mut self, settings: &AppSettings, floating: bool, separate: bool) -> u64 {
         let id = self.next_chat_id;
         self.next_chat_id = self.next_chat_id.saturating_add(1);
         let mut state = AppState::new();
@@ -958,6 +1063,7 @@ impl ZeroCodeApp {
             floating,
             separate,
         })));
+        id
     }
 
     fn detach_main_chat(&mut self, settings: &AppSettings) {
@@ -978,22 +1084,393 @@ impl ZeroCodeApp {
         })));
     }
 
-    fn add_tiled(&mut self, settings: &AppSettings) {
-        self.add_chat(settings, false, false);
-        let tiled = self
-            .extra_chats
-            .iter()
-            .filter(|pane| {
-                pane.try_lock()
-                    .map(|pane| !pane.floating && !pane.separate)
-                    .unwrap_or(false)
-            })
-            .count();
-        self.state.settings.split_count = (tiled + 1).clamp(2, 4);
-        self.state.settings.save();
+    /// Программный сплит главной панели (Ctrl+N).
+    fn split_programmatic(&mut self, settings: &AppSettings) {
+        if count_leaves(&self.tree) >= 4 {
+            return;
+        }
+        let new_id = self.add_chat(settings, false, false);
+        split_in(&mut self.tree, 0, SplitDir::Row, new_id);
+        self.spawn_anim = Some(SpawnAnim {
+            id: new_id,
+            started: Instant::now(),
+            from_rect: None,
+        });
     }
 
     // ---------- workspace ----------
+
+    // ---------- workspace: свободный сплит панелей ----------
+
+    fn pane_handle(&self, id: u64) -> Option<Arc<Mutex<ChatPane>>> {
+        self.extra_chats
+            .iter()
+            .find(|p| {
+                p.try_lock()
+                    .map(|g| g.id == id && !g.floating && !g.separate)
+                    .unwrap_or(false)
+            })
+            .cloned()
+    }
+
+    /// Кнопка сплита в заголовке: контур панели, разрезанный пополам.
+    fn split_icon_button(
+        ui: &mut egui::Ui,
+        settings: &AppSettings,
+        down: bool,
+        enabled: bool,
+        tooltip: &str,
+    ) -> bool {
+        let (rect, response) = ui.allocate_exact_size(egui::vec2(26.0, 26.0), egui::Sense::click());
+        let tint = if enabled {
+            settings.style.text_secondary.into_color32()
+        } else {
+            settings
+                .style
+                .text_muted
+                .into_color32()
+                .gamma_multiply(0.45)
+        };
+        if response.hovered() && enabled {
+            ui.painter()
+                .rect_filled(rect, 6.0, Self::hover_fill(settings));
+        }
+        let inner = rect.shrink(6.5);
+        let painter = ui.painter();
+        painter.rect_stroke(inner, 2.0, egui::Stroke::new(1.5_f32, tint));
+        let c = inner.center();
+        let stroke = egui::Stroke::new(1.5_f32, tint);
+        if down {
+            painter.line_segment(
+                [egui::pos2(inner.min.x, c.y), egui::pos2(inner.max.x, c.y)],
+                stroke,
+            );
+        } else {
+            painter.line_segment(
+                [egui::pos2(c.x, inner.min.y), egui::pos2(c.x, inner.max.y)],
+                stroke,
+            );
+        }
+        response
+            .on_hover_text(tooltip)
+            .on_hover_cursor(if enabled {
+                egui::CursorIcon::PointingHand
+            } else {
+                egui::CursorIcon::Default
+            })
+            .clicked()
+            && enabled
+    }
+
+    fn render_leaf(
+        &mut self,
+        ui: &mut egui::Ui,
+        id: u64,
+        rect: egui::Rect,
+        settings: &AppSettings,
+        icons: &IconSet,
+        actions: &mut Vec<PaneAction>,
+        leaves: usize,
+    ) {
+        // Анимация рождения: панель раскрывается из рамки родителя.
+        let mut display_rect = rect;
+        let anim = self
+            .spawn_anim
+            .as_ref()
+            .filter(|a| a.id == id)
+            .map(|a| (a.started, a.from_rect));
+        if let Some((started, from_rect)) = anim {
+            let p = (started.elapsed().as_secs_f32() / 0.28).clamp(0.0, 1.0);
+            let e = 1.0 - (1.0 - p).powi(3);
+            let from =
+                from_rect.unwrap_or_else(|| rect.shrink(rect.width().min(rect.height()) * 0.22));
+            display_rect = egui::Rect::from_min_max(
+                egui::pos2(
+                    from.min.x + (rect.min.x - from.min.x) * e,
+                    from.min.y + (rect.min.y - from.min.y) * e,
+                ),
+                egui::pos2(
+                    from.max.x + (rect.max.x - from.max.x) * e,
+                    from.max.y + (rect.max.y - from.max.y) * e,
+                ),
+            );
+            if p < 1.0 {
+                ui.ctx().request_repaint();
+            } else {
+                self.spawn_anim = None;
+            }
+        }
+
+        let can_split = leaves < 4;
+        let title = if id == 0 {
+            "Главная сессия".to_string()
+        } else {
+            self.pane_handle(id)
+                .and_then(|p| p.try_lock().ok().map(|g| g.title.clone()))
+                .unwrap_or_else(|| "Сессия".into())
+        };
+
+        ui.allocate_new_ui(egui::UiBuilder::new().max_rect(display_rect), |ui| {
+            egui::Frame::none()
+                .fill(settings.style.panel_bg.into_color32())
+                .stroke(egui::Stroke::new(
+                    1.0_f32,
+                    settings.style.border_subtle.into_color32(),
+                ))
+                .rounding(settings.style.radius)
+                .inner_margin(egui::Margin::same(12.0))
+                .show(ui, |ui| {
+                    ui.set_min_size(display_rect.size() - egui::vec2(24.0, 24.0));
+                    ui.set_min_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        icons.label(ui, "chat", 15.0, settings.style.accent.into_color32());
+                        let title_width = (ui.available_width() - 110.0).max(40.0);
+                        let (title_rect, title_response) = ui.allocate_exact_size(
+                            egui::vec2(title_width, 20.0),
+                            egui::Sense::hover(),
+                        );
+                        ui.painter().with_clip_rect(title_rect).text(
+                            egui::pos2(title_rect.left(), title_rect.center().y),
+                            egui::Align2::LEFT_CENTER,
+                            &title,
+                            egui::FontId::proportional(12.5),
+                            settings.style.text_main.into_color32(),
+                        );
+                        title_response.on_hover_text(title.clone());
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if id != 0 {
+                                if Self::tile_icon(
+                                    ui,
+                                    icons,
+                                    "close",
+                                    settings.style.text_muted.into_color32(),
+                                    "Закрыть панель",
+                                    settings,
+                                ) {
+                                    actions.push(PaneAction::Close(id));
+                                }
+                                if Self::tile_icon(
+                                    ui,
+                                    icons,
+                                    "window-tabs",
+                                    settings.style.text_muted.into_color32(),
+                                    "Открыть в отдельном окне",
+                                    settings,
+                                ) {
+                                    actions.push(PaneAction::Separate(id));
+                                }
+                            }
+                            let right_tip = if can_split {
+                                "Разделить панель: новая сессия справа"
+                            } else {
+                                "Максимум 4 панели"
+                            };
+                            let down_tip = if can_split {
+                                "Разделить панель: новая сессия снизу"
+                            } else {
+                                "Максимум 4 панели"
+                            };
+                            if Self::split_icon_button(ui, settings, true, can_split, down_tip) {
+                                actions.push(PaneAction::Split {
+                                    target: id,
+                                    dir: SplitDir::Column,
+                                    from_rect: rect,
+                                });
+                            }
+                            if Self::split_icon_button(ui, settings, false, can_split, right_tip) {
+                                actions.push(PaneAction::Split {
+                                    target: id,
+                                    dir: SplitDir::Row,
+                                    from_rect: rect,
+                                });
+                            }
+                        });
+                    });
+                    ui.separator();
+                    if id == 0 {
+                        if leaves == 1 {
+                            self.chat.ui(ui, &mut self.state, settings, icons);
+                        } else {
+                            self.chat.compact_ui(ui, &mut self.state, settings, icons);
+                        }
+                    } else if let Some(pane) = self.pane_handle(id) {
+                        if let Ok(mut pane) = pane.try_lock() {
+                            let ChatPane { state, view, .. } = &mut *pane;
+                            view.compact_ui(ui, state, settings, icons);
+                        }
+                    }
+                });
+        });
+    }
+
+    fn render_divider(
+        &mut self,
+        ui: &mut egui::Ui,
+        sep_rect: egui::Rect,
+        node_rect: egui::Rect,
+        dir: SplitDir,
+        ratio: &mut f32,
+        settings: &AppSettings,
+    ) {
+        const GAP: f32 = 10.0;
+        ui.allocate_new_ui(egui::UiBuilder::new().max_rect(sep_rect), |ui| {
+            let (_, response) = ui.allocate_exact_size(sep_rect.size(), egui::Sense::drag());
+            let active = response.hovered() || response.dragged();
+            let color = if active {
+                settings.style.accent.into_color32().gamma_multiply(0.85)
+            } else {
+                settings
+                    .style
+                    .border_subtle
+                    .into_color32()
+                    .gamma_multiply(0.8)
+            };
+            let line = match dir {
+                SplitDir::Row => egui::Rect::from_center_size(
+                    sep_rect.center(),
+                    egui::vec2(1.5, sep_rect.height()),
+                ),
+                SplitDir::Column => egui::Rect::from_center_size(
+                    sep_rect.center(),
+                    egui::vec2(sep_rect.width(), 1.5),
+                ),
+            };
+            ui.painter().rect_filled(line, 1.0, color);
+            if active {
+                ui.ctx().set_cursor_icon(match dir {
+                    SplitDir::Row => egui::CursorIcon::ResizeHorizontal,
+                    SplitDir::Column => egui::CursorIcon::ResizeVertical,
+                });
+            }
+            if response.dragged() && self.spawn_anim.is_none() {
+                if let Some(pos) = ui.ctx().input(|i| i.pointer.hover_pos()) {
+                    match dir {
+                        SplitDir::Row => {
+                            let inner = (node_rect.width() - GAP).max(1.0);
+                            let w1 =
+                                (pos.x - node_rect.min.x).clamp(140.0, (inner - 140.0).max(140.0));
+                            *ratio = w1 / inner;
+                        }
+                        SplitDir::Column => {
+                            let inner = (node_rect.height() - GAP).max(1.0);
+                            let h1 =
+                                (pos.y - node_rect.min.y).clamp(140.0, (inner - 140.0).max(140.0));
+                            *ratio = h1 / inner;
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    fn render_node(
+        &mut self,
+        ui: &mut egui::Ui,
+        node: &mut SplitNode,
+        rect: egui::Rect,
+        settings: &AppSettings,
+        icons: &IconSet,
+        actions: &mut Vec<PaneAction>,
+        leaves: usize,
+    ) {
+        const GAP: f32 = 10.0;
+        match node {
+            SplitNode::Leaf(id) => {
+                let id = *id;
+                self.render_leaf(ui, id, rect, settings, icons, actions, leaves);
+            }
+            SplitNode::Split {
+                dir,
+                ratio,
+                first,
+                second,
+            } => {
+                let dir = *dir;
+                let (rect_a, sep_rect, rect_b) = match dir {
+                    SplitDir::Row => {
+                        let inner = (rect.width() - GAP).max(1.0);
+                        let w1 = inner * *ratio;
+                        (
+                            egui::Rect::from_min_size(rect.min, egui::vec2(w1, rect.height())),
+                            egui::Rect::from_min_size(
+                                egui::pos2(rect.min.x + w1, rect.min.y),
+                                egui::vec2(GAP, rect.height()),
+                            ),
+                            egui::Rect::from_min_size(
+                                egui::pos2(rect.min.x + w1 + GAP, rect.min.y),
+                                egui::vec2(inner - w1, rect.height()),
+                            ),
+                        )
+                    }
+                    SplitDir::Column => {
+                        let inner = (rect.height() - GAP).max(1.0);
+                        let h1 = inner * *ratio;
+                        (
+                            egui::Rect::from_min_size(rect.min, egui::vec2(rect.width(), h1)),
+                            egui::Rect::from_min_size(
+                                egui::pos2(rect.min.x, rect.min.y + h1),
+                                egui::vec2(rect.width(), GAP),
+                            ),
+                            egui::Rect::from_min_size(
+                                egui::pos2(rect.min.x, rect.min.y + h1 + GAP),
+                                egui::vec2(rect.width(), inner - h1),
+                            ),
+                        )
+                    }
+                };
+                self.render_node(ui, first, rect_a, settings, icons, actions, leaves);
+                self.render_divider(ui, sep_rect, rect, dir, ratio, settings);
+                self.render_node(ui, second, rect_b, settings, icons, actions, leaves);
+            }
+        }
+    }
+
+    fn apply_actions(&mut self, actions: Vec<PaneAction>, settings: &AppSettings) {
+        for action in actions {
+            match action {
+                PaneAction::Split {
+                    target,
+                    dir,
+                    from_rect,
+                } => {
+                    if count_leaves(&self.tree) < 4 && tree_contains(&self.tree, target) {
+                        let new_id = self.add_chat(settings, false, false);
+                        split_in(&mut self.tree, target, dir, new_id);
+                        self.spawn_anim = Some(SpawnAnim {
+                            id: new_id,
+                            started: Instant::now(),
+                            from_rect: Some(from_rect),
+                        });
+                    }
+                }
+                PaneAction::Close(id) => {
+                    self.extra_chats.retain(|pane| {
+                        pane.try_lock()
+                            .map(|g| g.id != id || g.floating || g.separate)
+                            .unwrap_or(true)
+                    });
+                    if id != 0 {
+                        let tree = std::mem::replace(&mut self.tree, SplitNode::Leaf(0));
+                        self.tree = remove_leaf(tree, id);
+                    }
+                }
+                PaneAction::Separate(id) => {
+                    for pane_handle in &self.extra_chats {
+                        if let Ok(mut pane) = pane_handle.try_lock() {
+                            if pane.id == id {
+                                pane.separate = true;
+                                pane.floating = false;
+                            }
+                        }
+                    }
+                    if id != 0 {
+                        let tree = std::mem::replace(&mut self.tree, SplitNode::Leaf(0));
+                        self.tree = remove_leaf(tree, id);
+                    }
+                }
+            }
+        }
+    }
 
     fn workspace(
         &mut self,
@@ -1002,7 +1479,7 @@ impl ZeroCodeApp {
         icons: &IconSet,
         ctx: &egui::Context,
     ) {
-        let visible_count = settings.split_count.clamp(1, 4);
+        let leaves = count_leaves(&self.tree);
 
         ui.horizontal(|ui| {
             icons.label(ui, "columns", 17.0, settings.style.accent.into_color32());
@@ -1011,54 +1488,13 @@ impl ZeroCodeApp {
                     .strong()
                     .color(settings.style.text_main),
             );
-            ui.add_space(10.0);
+            ui.add_space(8.0);
             ui.label(
-                egui::RichText::new("Панелей")
+                egui::RichText::new(format!("панели: {leaves}/4"))
                     .small()
                     .color(settings.style.text_muted),
             );
-            for count in 1..=4usize {
-                let selected = visible_count == count;
-                let (rect, response) =
-                    ui.allocate_exact_size(egui::vec2(28.0, 28.0), egui::Sense::click());
-                let fill = if selected {
-                    settings.style.accent.into_color32()
-                } else if response.hovered() {
-                    Self::hover_fill(settings)
-                } else {
-                    egui::Color32::TRANSPARENT
-                };
-                ui.painter().rect_filled(rect, 7.0, fill);
-                ui.painter().text(
-                    rect.center(),
-                    egui::Align2::CENTER_CENTER,
-                    count.to_string(),
-                    egui::FontId::proportional(12.0),
-                    if selected {
-                        settings.style.background.into_color32()
-                    } else {
-                        settings.style.text_secondary.into_color32()
-                    },
-                );
-                if response
-                    .on_hover_cursor(egui::CursorIcon::PointingHand)
-                    .clicked()
-                {
-                    self.state.settings.split_count = count;
-                    self.state.settings.save();
-                }
-            }
             ui.separator();
-            if Self::tile_icon(
-                ui,
-                icons,
-                "plus",
-                settings.style.text_secondary.into_color32(),
-                "Добавить сессию в сетку",
-                settings,
-            ) {
-                self.add_tiled(settings);
-            }
             if Self::tile_icon(
                 ui,
                 icons,
@@ -1092,241 +1528,23 @@ impl ZeroCodeApp {
         ui.add_space(8.0);
 
         let panes = self.extra_chats.clone();
-        let mut close_ids: Vec<u64> = Vec::new();
-        let mut separate_ids: Vec<u64> = Vec::new();
-
-        if visible_count == 1 {
-            egui::Frame::none()
-                .fill(settings.style.panel_bg.into_color32())
-                .stroke(egui::Stroke::new(
-                    1.0_f32,
-                    settings.style.border_subtle.into_color32(),
-                ))
-                .rounding(settings.style.radius)
-                .inner_margin(egui::Margin::same(14.0))
-                .show(ui, |ui| {
-                    // Минус inner_margin фрейма (14 сверху + 14 снизу), иначе низ панели уезжает за экран.
-                    ui.set_min_height((ui.available_height() - 28.0).max(100.0));
-                    self.chat.ui(ui, &mut self.state, settings, icons);
-                });
-        } else {
-            let body = ui.available_rect_before_wrap();
-            let count = visible_count;
-            let columns = match count {
-                3 => 3,
-                _ => 2,
-            };
-            let gap = 12.0;
-            let visible_panes: Vec<_> = panes
-                .iter()
-                .filter_map(|pane| {
-                    pane.try_lock()
-                        .ok()
-                        .filter(|pane| !pane.floating && !pane.separate)
-                        .map(|_| pane.clone())
-                })
-                .take(count.saturating_sub(1))
-                .collect();
-            let rows = count.div_ceil(columns);
-            let cell_w = (body.width() - gap * (columns - 1) as f32) / columns as f32;
-            let cell_h = (body.height() - gap * (rows - 1) as f32) / rows as f32;
-
-            for index in 0..count {
-                let cell_rect = egui::Rect::from_min_size(
-                    body.min
-                        + egui::vec2(
-                            (index % columns) as f32 * (cell_w + gap),
-                            (index / columns) as f32 * (cell_h + gap),
-                        ),
-                    egui::vec2(cell_w, cell_h),
-                );
-                if index > 0 && visible_panes.get(index - 1).is_none() {
-                    // Пустая ячейка
-                    ui.allocate_new_ui(egui::UiBuilder::new().max_rect(cell_rect), |ui| {
-                        egui::Frame::none()
-                            .fill(settings.style.panel_bg.into_color32())
-                            .stroke(egui::Stroke::new(
-                                1.0_f32,
-                                settings.style.border_subtle.into_color32(),
-                            ))
-                            .rounding(settings.style.radius)
-                            .inner_margin(egui::Margin::same(14.0))
-                            .show(ui, |ui| {
-                                ui.set_min_size(cell_rect.size() - egui::vec2(28.0, 28.0));
-                                ui.horizontal(|ui| {
-                                    icons.label(
-                                        ui,
-                                        "chat",
-                                        15.0,
-                                        settings.style.text_muted.into_color32(),
-                                    );
-                                    ui.label(
-                                        egui::RichText::new("Новая панель")
-                                            .size(12.5)
-                                            .color(settings.style.text_secondary.into_color32()),
-                                    );
-                                    ui.with_layout(
-                                        egui::Layout::right_to_left(egui::Align::Center),
-                                        |ui| {
-                                            if Self::tile_icon(
-                                                ui,
-                                                icons,
-                                                "plus",
-                                                settings.style.text_muted.into_color32(),
-                                                "Создать чат в этой панели",
-                                                settings,
-                                            ) {
-                                                self.add_tiled(settings);
-                                            }
-                                        },
-                                    );
-                                });
-                                ui.separator();
-                                ui.vertical_centered(|ui| {
-                                    ui.add_space((ui.available_height() * 0.28).max(24.0));
-                                    icons.label(
-                                        ui,
-                                        "chat",
-                                        22.0,
-                                        settings.style.text_muted.into_color32(),
-                                    );
-                                    ui.add_space(10.0);
-                                    ui.label(
-                                        egui::RichText::new("Пустая панель")
-                                            .strong()
-                                            .color(settings.style.text_secondary.into_color32()),
-                                    );
-                                    ui.add_space(4.0);
-                                    ui.label(
-                                        egui::RichText::new("Здесь будет отдельный диалог")
-                                            .small()
-                                            .color(settings.style.text_muted.into_color32()),
-                                    );
-                                    ui.add_space(10.0);
-                                    if icons
-                                        .button_with_text(
-                                            ui,
-                                            "plus",
-                                            "Создать чат",
-                                            settings.style.text_main.into_color32(),
-                                        )
-                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                        .clicked()
-                                    {
-                                        self.add_tiled(settings);
-                                    }
-                                });
-                            });
-                    });
-                } else {
-                    // Занятая ячейка
-                    let pane_id = if index == 0 {
-                        0
-                    } else {
-                        visible_panes
-                            .get(index - 1)
-                            .and_then(|p| p.try_lock().ok().map(|g| g.id))
-                            .unwrap_or(0)
-                    };
-                    let title = if pane_id == 0 {
-                        "Главная сессия".to_string()
-                    } else {
-                        visible_panes
-                            .get(index - 1)
-                            .and_then(|p| p.try_lock().ok().map(|g| g.title.clone()))
-                            .unwrap_or_else(|| "Главная сессия".to_string())
-                    };
-                    let state_ptr = if index == 0 {
-                        None
-                    } else {
-                        visible_panes.get(index - 1).cloned()
-                    };
-
-                    ui.allocate_new_ui(egui::UiBuilder::new().max_rect(cell_rect), |ui| {
-                        egui::Frame::none()
-                            .fill(settings.style.panel_bg.into_color32())
-                            .stroke(egui::Stroke::new(
-                                1.0_f32,
-                                settings.style.border_subtle.into_color32(),
-                            ))
-                            .rounding(settings.style.radius)
-                            .inner_margin(egui::Margin::same(12.0))
-                            .show(ui, |ui| {
-                                ui.set_min_size(cell_rect.size() - egui::vec2(24.0, 24.0));
-                                ui.set_min_width(ui.available_width());
-                                ui.horizontal(|ui| {
-                                    icons.label(
-                                        ui,
-                                        "chat",
-                                        15.0,
-                                        settings.style.accent.into_color32(),
-                                    );
-                                    let title_width = (ui.available_width() - 86.0).max(40.0);
-                                    let (title_rect, title_response) = ui.allocate_exact_size(
-                                        egui::vec2(title_width, 20.0),
-                                        egui::Sense::hover(),
-                                    );
-                                    ui.painter().with_clip_rect(title_rect).text(
-                                        egui::pos2(title_rect.left(), title_rect.center().y),
-                                        egui::Align2::LEFT_CENTER,
-                                        &title,
-                                        egui::FontId::proportional(13.0),
-                                        settings.style.text_main.into_color32(),
-                                    );
-                                    title_response.on_hover_text(title.clone());
-                                    ui.with_layout(
-                                        egui::Layout::right_to_left(egui::Align::Center),
-                                        |ui| {
-                                            if pane_id != 0 {
-                                                if Self::tile_icon(
-                                                    ui,
-                                                    icons,
-                                                    "close",
-                                                    settings.style.text_muted.into_color32(),
-                                                    "Закрыть панель",
-                                                    settings,
-                                                ) {
-                                                    close_ids.push(pane_id);
-                                                }
-                                                if Self::tile_icon(
-                                                    ui,
-                                                    icons,
-                                                    "window-tabs",
-                                                    settings.style.text_muted.into_color32(),
-                                                    "Открыть в отдельном окне",
-                                                    settings,
-                                                ) {
-                                                    separate_ids.push(pane_id);
-                                                }
-                                            } else if Self::tile_icon(
-                                                ui,
-                                                icons,
-                                                "plus",
-                                                settings.style.text_muted.into_color32(),
-                                                "Добавить сессию в сетку",
-                                                settings,
-                                            ) {
-                                                self.add_tiled(settings);
-                                            }
-                                        },
-                                    );
-                                });
-                                ui.separator();
-                                if pane_id == 0 {
-                                    self.chat.compact_ui(ui, &mut self.state, settings, icons);
-                                } else if let Some(pane) = state_ptr {
-                                    if let Ok(mut pane) = pane.try_lock() {
-                                        let ChatPane { state, view, .. } = &mut *pane;
-                                        view.compact_ui(ui, state, settings, icons);
-                                    }
-                                }
-                            });
-                    });
-                }
-            }
-        }
+        let mut actions: Vec<PaneAction> = Vec::new();
+        let body = ui.available_rect_before_wrap();
+        let mut tree = std::mem::replace(&mut self.tree, SplitNode::Leaf(0));
+        self.render_node(
+            ui,
+            &mut tree,
+            body.shrink(2.0),
+            settings,
+            icons,
+            &mut actions,
+            leaves,
+        );
+        self.tree = tree;
+        self.apply_actions(actions, settings);
 
         // Мини-чаты поверх и отдельные окна Windows
+        let mut close_ids: Vec<u64> = Vec::new();
         if let Ok(mut pending) = self.pending_close_ids.try_lock() {
             if !pending.is_empty() {
                 close_ids.append(&mut pending);
@@ -1431,34 +1649,11 @@ impl ZeroCodeApp {
         if !close_ids.is_empty() {
             self.extra_chats.retain(|pane| {
                 if let Ok(p) = pane.try_lock() {
-                    !close_ids.contains(&p.id)
+                    !(close_ids.contains(&p.id) && (p.floating || p.separate))
                 } else {
                     true
                 }
             });
-            let tiled = self
-                .extra_chats
-                .iter()
-                .filter(|pane| {
-                    pane.try_lock()
-                        .map(|pane| !pane.floating && !pane.separate)
-                        .unwrap_or(false)
-                })
-                .count();
-            if tiled + 1 < self.state.settings.split_count {
-                self.state.settings.split_count = (tiled + 1).max(1);
-                self.state.settings.save();
-            }
-        }
-        if !separate_ids.is_empty() {
-            for pane_handle in &self.extra_chats {
-                if let Ok(mut pane) = pane_handle.try_lock() {
-                    if separate_ids.contains(&pane.id) {
-                        pane.separate = true;
-                        pane.floating = false;
-                    }
-                }
-            }
         }
     }
 
@@ -1966,20 +2161,19 @@ impl ZeroCodeApp {
                                             18.0,
                                             settings.style.accent.into_color32(),
                                         );
-                                        ui.label(
-                                            egui::RichText::new("Чаты в сетке").color(text),
-                                        );
-                                        for count in 1..=4 {
-                                            if ui
-                                                .selectable_label(
-                                                    settings.split_count == count,
-                                                    format!("{count}"),
+                                        ui.vertical(|ui| {
+                                            ui.label(
+                                                egui::RichText::new("Панели сессий")
+                                                    .color(text),
+                                            );
+                                            ui.label(
+                                                egui::RichText::new(
+                                                    "кнопки в заголовке панели делят её пополам, размеры тянутся за разделители",
                                                 )
-                                                .clicked()
-                                            {
-                                                settings.split_count = count;
-                                            }
-                                        }
+                                                .small()
+                                                .color(muted),
+                                            );
+                                        });
                                     });
                                     ui.horizontal(|ui| {
                                         icons.label(
@@ -2200,7 +2394,7 @@ impl eframe::App for ZeroCodeApp {
         if new_chat {
             self.page = Page::Home;
             let current = self.state.settings.clone();
-            self.add_tiled(&current);
+            self.split_programmatic(&current);
         }
 
         let settings = self.state.settings.clone();
